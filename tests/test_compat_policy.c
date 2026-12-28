@@ -484,15 +484,104 @@ test_appstore_sandbox_token_and_main_thread_policies(void)
 	assert(rw_loopback_connect_timeout_sec(60000LL) == 30);
 }
 
+static void
+test_fp_auto_enroll_gate(void)
+{
+	const uint64_t dsid = 1234567890ULL;
+	/* Only appstored + loopback + unarmed + positive DSID + valid token */
+	assert(rw_fp_should_auto_enroll(true, true, false, dsid, true, 0ULL, 0ULL, 1000LL, 0LL));
+	assert(!rw_fp_should_auto_enroll(false, true, false, dsid, true, 0ULL, 0ULL, 1000LL, 0LL));
+	assert(!rw_fp_should_auto_enroll(true, false, false, dsid, true, 0ULL, 0ULL, 1000LL, 0LL));
+	assert(!rw_fp_should_auto_enroll(true, true, true, dsid, true, 0ULL, 0ULL, 1000LL, 0LL));
+	assert(!rw_fp_should_auto_enroll(true, true, false, 0ULL, true, 0ULL, 0ULL, 1000LL, 0LL));
+	assert(!rw_fp_should_auto_enroll(true, true, false, dsid, false, 0ULL, 0ULL, 1000LL, 0LL));
+
+	/* Latched done DSID suppresses retries even on unarmed marker */
+	assert(!rw_fp_should_auto_enroll(true, true, false, dsid, true, dsid, 0ULL, 1000LL, 0LL));
+
+	/* 120 s per-DSID cooldown; clock going backwards does not suppress */
+	assert(!rw_fp_should_auto_enroll(true, true, false, dsid, true, 0ULL, dsid, 1000LL, 1000LL));
+	assert(!rw_fp_should_auto_enroll(true, true, false, dsid, true, 0ULL, dsid, 120999LL, 1000LL));
+	assert(rw_fp_should_auto_enroll(true, true, false, dsid, true, 0ULL, dsid, 121000LL, 1000LL));
+	assert(rw_fp_should_auto_enroll(true, true, false, dsid, true, 0ULL, dsid, 500LL, 1000LL));
+
+	/* A different DSID is not blocked by another account's cooldown */
+	assert(rw_fp_should_auto_enroll(true, true, false, dsid + 1ULL, true, 0ULL, dsid, 1000LL, 1000LL));
+}
+
+static void
+test_self_2fa_and_icloud_signout_policies(void)
+{
+	/* Self-2FA push gate: allow cmd=100 only when self-2FA is active */
+	assert(rw_ak_push_should_suppress_cmd(true, 100ULL) == true);
+	assert(rw_ak_push_should_suppress_cmd(false, 100ULL) == false);
+	assert(rw_ak_push_should_suppress_cmd(true, 300ULL) == false);
+	assert(rw_ak_push_should_suppress_cmd(true, 310ULL) == false);
+	assert(rw_ak_push_should_suppress_cmd(true, 0ULL) == false);
+	assert(rw_ak_push_should_suppress_cmd(true, 101ULL) == false);
+	assert(rw_ak_push_should_suppress_cmd_ex(true, true, 100ULL) == false);
+	assert(rw_ak_push_should_suppress_cmd_ex(true, false, 100ULL) == true);
+	assert(rw_ak_push_should_suppress_cmd_ex(false, false, 100ULL) == false);
+	assert(rw_ak_push_should_suppress_cmd_ex(true, false, 300ULL) == false);
+
+	/* /login_code URL builder accepts loopback only */
+	char lcu[96];
+	assert(rw_ak_login_code_url_build("http://127.0.0.1:6969/", lcu, sizeof(lcu)) == true);
+	assert(strcmp(lcu, "http://127.0.0.1:6969/login_code") == 0);
+	assert(rw_ak_login_code_url_build("http://127.0.0.1:6969", lcu, sizeof(lcu)) == true);
+	assert(strcmp(lcu, "http://127.0.0.1:6969/login_code") == 0);
+	assert(rw_ak_login_code_url_build("http://127.0.0.1:6969/v1/headers", lcu, sizeof(lcu)) == true);
+	assert(strcmp(lcu, "http://127.0.0.1:6969/login_code") == 0);
+	assert(rw_ak_login_code_url_build("http://localhost:6969/", lcu, sizeof(lcu)) == true);
+	assert(strcmp(lcu, "http://localhost:6969/login_code") == 0);
+	assert(rw_ak_login_code_url_build("https://example.com/", lcu, sizeof(lcu)) == false);
+	assert(rw_ak_login_code_url_build("http://192.168.1.10:6969/", lcu, sizeof(lcu)) == false);
+	assert(rw_ak_login_code_url_build(NULL, lcu, sizeof(lcu)) == false);
+
+	uint32_t lcv = 1u;
+	assert(rw_ak_login_code_validate(0LL, &lcv) == true && lcv == 0u);
+	assert(rw_ak_login_code_validate(4217LL, &lcv) == true && lcv == 4217u);
+	assert(rw_ak_login_code_validate(999999LL, &lcv) == true && lcv == 999999u);
+	assert(rw_ak_login_code_validate(-1LL, &lcv) == false && lcv == 0u);
+	assert(rw_ak_login_code_validate(1000000LL, &lcv) == false && lcv == 0u);
+
+	/* Sign-out hooks and narrow ACD override */
+	assert(rw_proc_wants_signout_hooks("Preferences"));
+	assert(rw_proc_wants_signout_hooks("appleaccountd"));
+	assert(!rw_proc_wants_signout_hooks("accountsd"));
+	assert(!rw_proc_wants_signout_hooks(NULL));
+	assert(rw_acd_should_allow_remove_override("com.apple.account.AppleAccount",
+	    "com.apple.accounts", 17L));
+	assert(!rw_acd_should_allow_remove_override("com.apple.account.Google",
+	    "com.apple.accounts", 17L));
+	assert(!rw_acd_should_allow_remove_override("com.apple.account.AppleAccount",
+	    "com.apple.accounts", 18L));
+
+	/* SpringBoard carrier OTA provisioning alert guard */
+	assert(rw_sb_prov_should_suppress(true, 0));
+	assert(rw_sb_prov_should_suppress(true, 1));
+	assert(rw_sb_prov_should_suppress(true, 2));
+	assert(!rw_sb_prov_should_suppress(true, 3));
+	assert(!rw_sb_prov_should_suppress(false, 2));
+
+	/* Expanded iCloud Keychain-only daemon coverage */
+	assert(rw_proc_needs_kc_compat("syncdefaultsd"));
+	assert(rw_proc_needs_kc_compat("icloudmailagent"));
+	assert(rw_proc_needs_kc_compat("gamed"));
+	assert(rw_proc_needs_kc_compat("mstreamd"));
+}
+
 int
 main(void)
 {
+	test_self_2fa_and_icloud_signout_policies();
 	test_disabled_plist_xml();
 	test_disabled_plist_bplist();
 	test_fp_daemon_effective_presence();
 	test_fp_hw_probe_and_availability();
 	test_role_classifiers();
 	test_appstore_sandbox_token_and_main_thread_policies();
+	test_fp_auto_enroll_gate();
 	puts("PASS: test_compat_policy");
 	return 0;
 }

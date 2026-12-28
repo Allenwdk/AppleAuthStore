@@ -539,6 +539,10 @@ rw_proc_is_icloud_kc_only(const char *proc)
 		"ckdiscretionaryd",
 		"fileproviderd",
 		"identityservicesd",
+		"syncdefaultsd",
+		"icloudmailagent",
+		"mstreamd",
+		"gamed",
 		"Passwords",
 	};
 	if (proc == NULL || proc[0] == '\0') {
@@ -776,6 +780,119 @@ rw_store_should_register_late_hooks_v23(
 		return false;
 	}
 	return true;
+}
+
+/*
+ * Zero-VM FairPlay auto-enroll trigger gate (appstored side): only fires for
+ * appstored with loopback anisetted, no armed marker, positive DSID, valid
+ * X-Token length, not latched for this DSID, and at most once per 120 s.
+ */
+static inline RW_COMPAT_UNUSED bool
+rw_fp_should_auto_enroll(
+    bool is_appstored,
+    bool loopback,
+    bool armed_marker_exists,
+    uint64_t dsid,
+    bool has_xtoken,
+    uint64_t latched_done_dsid,
+    uint64_t last_attempt_dsid,
+    int64_t now_ms,
+    int64_t last_attempt_ms)
+{
+	if (!is_appstored || !loopback || armed_marker_exists || dsid == 0ULL || !has_xtoken) {
+		return false;
+	}
+	if (latched_done_dsid == dsid) {
+		return false;
+	}
+	if (last_attempt_dsid == dsid && last_attempt_ms > 0LL &&
+	    now_ms >= last_attempt_ms && (now_ms - last_attempt_ms) < 120000LL) {
+		return false;
+	}
+	return true;
+}
+
+/* ============================================================================
+ * Self-2FA push gate + login-code URL/range validation + sign-out policy helpers
+ * ============================================================================ */
+#define RW_AK_PUSH_CMD_LOGIN_CODE 100ULL /* 0x64: AKPushMessageCommandShowLoginCode */
+#define RW_SELF_2FA_DISABLE_PATH  "/private/var/db/unixnu-auth/disable_self_2fa"
+
+static inline RW_COMPAT_UNUSED bool
+rw_ak_push_should_suppress_cmd_ex(bool anisette_enabled, bool self_2fa_enabled, uint64_t cmd)
+{
+	return anisette_enabled && !self_2fa_enabled && cmd == RW_AK_PUSH_CMD_LOGIN_CODE;
+}
+
+static inline RW_COMPAT_UNUSED bool
+rw_ak_push_should_suppress_cmd(bool anisette_enabled, uint64_t cmd)
+{
+	return rw_ak_push_should_suppress_cmd_ex(anisette_enabled, false, cmd);
+}
+
+static inline RW_COMPAT_UNUSED bool
+rw_ak_login_code_url_build(const char *base_url, char *out, size_t cap)
+{
+	if (out != NULL && cap > 0u) out[0] = '\0';
+	if (base_url == NULL || out == NULL || cap < 32u) return false;
+	if (strncmp(base_url, "http://", 7u) != 0) return false;
+	const char *host = base_url + 7u;
+	bool is_lb = false;
+	if (strncmp(host, "127.0.0.1", 9u) == 0 &&
+	    (host[9] == ':' || host[9] == '/' || host[9] == '\0')) {
+		is_lb = true;
+	} else if (strncmp(host, "localhost", 9u) == 0 &&
+	    (host[9] == ':' || host[9] == '/' || host[9] == '\0')) {
+		is_lb = true;
+	} else if (strncmp(host, "[::1]", 5u) == 0 &&
+	    (host[5] == ':' || host[5] == '/' || host[5] == '\0')) {
+		is_lb = true;
+	}
+	if (!is_lb) return false;
+	const char *path_start = strchr(host, '/');
+	size_t prefix_len = path_start != NULL ? (size_t)(path_start - base_url) : strlen(base_url);
+	static const char k_ep[] = "/login_code";
+	const size_t ep_len = sizeof(k_ep) - 1u;
+	if (prefix_len == 0u || prefix_len + ep_len + 1u > cap) return false;
+	memcpy(out, base_url, prefix_len);
+	memcpy(out + prefix_len, k_ep, ep_len + 1u);
+	return true;
+}
+
+static inline RW_COMPAT_UNUSED bool
+rw_ak_login_code_validate(int64_t raw_val, uint32_t *out_code)
+{
+	if (out_code != NULL) *out_code = 0u;
+	if (raw_val < 0LL || raw_val > 999999LL) return false;
+	if (out_code != NULL) *out_code = (uint32_t)raw_val;
+	return true;
+}
+
+static inline RW_COMPAT_UNUSED bool
+rw_proc_wants_signout_hooks(const char *proc)
+{
+	if (proc == NULL || proc[0] == '\0') {
+		return false;
+	}
+	return strcmp(proc, "Preferences") == 0 ||
+	       strcmp(proc, "appleaccountd") == 0;
+}
+
+static inline RW_COMPAT_UNUSED bool
+rw_acd_should_allow_remove_override(const char *acct_type, const char *err_domain, long err_code)
+{
+	if (acct_type == NULL || err_domain == NULL) {
+		return false;
+	}
+	return strcmp(acct_type, "com.apple.account.AppleAccount") == 0 &&
+	       strcmp(err_domain, "com.apple.accounts") == 0 &&
+	       err_code == 17L;
+}
+
+static inline RW_COMPAT_UNUSED bool
+rw_sb_prov_should_suppress(bool guard_enabled, int status)
+{
+	return guard_enabled && (status == 0 || status == 1 || status == 2);
 }
 
 #ifdef __cplusplus

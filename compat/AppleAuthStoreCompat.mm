@@ -97,6 +97,7 @@ static bool g_is_mad = false;
 static bool g_is_installd = false;
 static bool g_is_cdpd = false;
 static bool g_is_cloudd = false;
+static bool g_is_sbd = false;
 static bool g_is_icloud_kc_only = false;
 static bool g_is_apsd = false;
 static bool g_is_nehelper = false;
@@ -395,6 +396,11 @@ rw_image_base_wants_rehook(bool is_passd, bool is_preferences, const char *base)
 	}
 	if (is_preferences) {
 		return strcmp(base, "AppleAccount") == 0 ||
+		    strcmp(base, "AppleAccountUI") == 0 ||
+		    strcmp(base, "AppleAccountSettingsUI") == 0 ||
+		    strcmp(base, "AppleIDSSOAuthentication") == 0 ||
+		    strcmp(base, "CommunicationsSetupUI") == 0 ||
+		    strcmp(base, "IDS") == 0 ||
 		    strcmp(base, "AuthKit") == 0;
 	}
 	return strcmp(base, "NetworkServiceProxy") == 0 ||
@@ -2153,7 +2159,17 @@ rw_proc_wants_baa_hooks(const char *proc)
 	       strcmp(proc, "appleaccountd") == 0 ||
 	       strcmp(proc, "accountsd") == 0 ||
 	       strcmp(proc, "ind") == 0 ||
-	       strcmp(proc, "familycircled") == 0;
+	       strcmp(proc, "familycircled") == 0 ||
+	       strcmp(proc, "com.apple.sbd") == 0 ||
+	       strcmp(proc, "bird") == 0 ||
+	       strcmp(proc, "cloudphotod") == 0 ||
+	       strcmp(proc, "syncdefaultsd") == 0 ||
+	       strcmp(proc, "dataaccessd") == 0 ||
+	       strcmp(proc, "calaccessd") == 0 ||
+	       strcmp(proc, "ProtectedCloudKeySyncing") == 0 ||
+	       strcmp(proc, "cdpd") == 0 ||
+	       strcmp(proc, "icloudmailagent") == 0 ||
+	       strcmp(proc, "mstreamd") == 0;
 }
 
 static inline __attribute__((unused)) bool
@@ -3124,7 +3140,16 @@ rw_proc_wants_icloud_identity_align(const char *proc)
 	       strcmp(proc, "Preferences") == 0 ||
 	       strcmp(proc, "ind") == 0 ||
 	       strcmp(proc, "familycircled") == 0 ||
-	       strcmp(proc, "cloudd") == 0;
+	       strcmp(proc, "cloudd") == 0 ||
+	       strcmp(proc, "com.apple.sbd") == 0 ||
+	       strcmp(proc, "bird") == 0 ||
+	       strcmp(proc, "cloudphotod") == 0 ||
+	       strcmp(proc, "syncdefaultsd") == 0 ||
+	       strcmp(proc, "dataaccessd") == 0 ||
+	       strcmp(proc, "calaccessd") == 0 ||
+	       strcmp(proc, "ProtectedCloudKeySyncing") == 0 ||
+	       strcmp(proc, "cdpd") == 0 ||
+	       strcmp(proc, "icloudmailagent") == 0;
 }
 
 /*
@@ -3475,14 +3500,6 @@ rw_diag_fnv24(const char *s, size_t n)
 	}
 	h = (h ^ (h >> 24)) & 0x00ffffffu;
 	return h == 0u ? 1u : h;
-}
-
-#define RW_AK_PUSH_CMD_LOGIN_CODE 100ULL /* 0x64: AKPushMessageCommandShowLoginCode -> ADIGenerateOTPCode */
-
-static inline __attribute__((unused)) bool
-rw_ak_push_should_suppress_cmd(bool anisette_enabled, uint64_t cmd)
-{
-	return anisette_enabled && cmd == RW_AK_PUSH_CMD_LOGIN_CODE;
 }
 
 static inline __attribute__((unused)) bool
@@ -9660,16 +9677,118 @@ hook_ak_public_aps_token(id self, SEL _cmd)
 }
 
 /*
+ * Self-2FA Trusted Device support (clean-room ADIGenerateOTPCode via unixnu-anisetted /login_code):
+ *   - Active whenever loopback unixnu-anisetted is configured and the emergency kill-switch
+ *     file /private/var/db/unixnu-auth/disable_self_2fa is absent.
+ *   - Hooks +[AKAppleIDCodeGenerator generateLoginCode:] in akd so both Settings -> Get Verification
+ *     Code and incoming APNs cmd=100 Allow/Don't Allow popups generate genuine Apple 6-digit codes.
+ *   - Never logs the live 6-digit code value anywhere.
+ */
+static bool
+rw_self_2fa_enabled(void)
+{
+	NSString *urlStr = rw_anisette_configured_url();
+	if (urlStr == nil || urlStr.UTF8String == NULL) {
+		return false;
+	}
+	if (!rw_anisette_is_loopback_url(urlStr.UTF8String)) {
+		return false;
+	}
+	return access(RW_SELF_2FA_DISABLE_PATH, F_OK) != 0;
+}
+
+static bool
+rw_fetch_login_code(uint32_t *out_code)
+{
+	if (out_code != NULL) *out_code = 0u;
+	if (out_code == NULL || t_in_anisette_fetch > 0) {
+		return false;
+	}
+	NSString *baseStr = rw_anisette_configured_url();
+	if (baseStr == nil || baseStr.UTF8String == NULL) {
+		return false;
+	}
+	char epBuf[360];
+	if (!rw_ak_login_code_url_build(baseStr.UTF8String, epBuf, sizeof(epBuf))) {
+		return false;
+	}
+	NSURL *url = [NSURL URLWithString:[NSString stringWithUTF8String:epBuf]];
+	if (url == nil) {
+		return false;
+	}
+
+	t_in_anisette_fetch++;
+	NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+	req.HTTPMethod = @"GET";
+	[req setValue:@"UniXNUAnisette/1.0" forHTTPHeaderField:@"User-Agent"];
+	[req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+
+	long status = 0;
+	NSData *respData = nil;
+	bool is_lb = rw_anisette_is_loopback_url(baseStr.UTF8String);
+	for (int attempt = 0; ; attempt++) {
+		status = 0;
+		respData = rw_sync_http_request(rw_sapd_session(), req, 8, 4096u, &status, NULL);
+		if (!rw_anisette_should_retry_connect(is_lb, status, attempt)) {
+			break;
+		}
+		usleep(150000);
+	}
+	t_in_anisette_fetch--;
+
+	if (status != 200 || respData == nil || respData.length == 0u) {
+		return false;
+	}
+	id parsed = [NSJSONSerialization JSONObjectWithData:respData options:0 error:nil];
+	if (![parsed isKindOfClass:[NSDictionary class]]) {
+		return false;
+	}
+	id codeObj = ((NSDictionary *)parsed)[@"code"];
+	if (![codeObj isKindOfClass:[NSNumber class]]) {
+		return false;
+	}
+	int64_t raw = [(NSNumber *)codeObj longLongValue];
+	return rw_ak_login_code_validate(raw, out_code);
+}
+
+static id (*orig_ak_generate_login_code)(id, SEL, NSError **);
+static uint32_t g_ak_codegen_log_cnt = 0;
+
+static id
+hook_ak_generate_login_code(id self, SEL _cmd, NSError **errorOut)
+{
+	if (g_is_akd && rw_self_2fa_enabled()) {
+		uint32_t code = 0u;
+		if (rw_fetch_login_code(&code)) {
+			if (errorOut != NULL) {
+				*errorOut = nil;
+			}
+			if (__atomic_fetch_add(&g_ak_codegen_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+				rw_log("unixnu_auth[akd]: AKAppleIDCodeGenerator generateLoginCode -> local ADI OK\n");
+			}
+			rw_gsa_diag_append("login_code", "akd/2fa/generate", "ok", 200, 1);
+			return [NSNumber numberWithUnsignedInt:code];
+		}
+		if (__atomic_fetch_add(&g_ak_codegen_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+			rw_log("unixnu_auth[akd]: AKAppleIDCodeGenerator local /login_code unavailable, delegating to orig\n");
+		}
+		rw_gsa_diag_append("login_code", "akd/2fa/generate", "unavailable", 503, 0);
+	}
+	id (*orig_fn)(id, SEL, NSError **) = __atomic_load_n(&orig_ak_generate_login_code, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd, errorOut) : nil;
+}
+
+/*
  * akd: -[AKAppleIDPushHelperService _shouldProcessPushMessage:withAccount:] (0x1001976ec).
- * With native standalone APNs active on non-SEP hardware, Apple delivers 2FA login-code push
- * notifications (command == 0x64 / 100) to this device. Approving the prompt calls
- * +[AKAppleIDCodeGenerator generateLoginCode:] -> com.apple.adid (ADIGenerateOTPCode), which
- * always fails -45017 -> AKAnisetteError -8004 ("Unable to generate verification code").
- * Suppress ONLY command == 100 via Apple's native gate so FollowUp/device-list/PCS/circle
- * pushes pass through untouched while 2FA approval cleanly stays on real trusted devices/SMS.
+ * When self-2FA is enabled (default on loopback unixnu-anisetted), allows command == 100
+ * (AKPushMessageCommandShowLoginCode) through so akd calls our hooked
+ * +[AKAppleIDCodeGenerator generateLoginCode:] and presents the native Allow/Don't Allow
+ * map & 6-digit code alert. If /private/var/db/unixnu-auth/disable_self_2fa is present,
+ * cleanly suppresses command == 100 as an emergency fallback.
  */
 static BOOL (*orig_ak_should_process_push)(id, SEL, id, id);
 static uint32_t g_ak_push_suppress_log_cnt = 0;
+static uint32_t g_ak_push_allow_log_cnt = 0;
 
 static BOOL
 hook_ak_should_process_push(id self, SEL _cmd, id message, id account)
@@ -9678,13 +9797,22 @@ hook_ak_should_process_push(id self, SEL _cmd, id message, id account)
 		SEL cmd_sel = sel_registerName("command");
 		if ([message respondsToSelector:cmd_sel]) {
 			uint64_t cmd = ((NSUInteger (*)(id, SEL))objc_msgSend)(message, cmd_sel);
-			if (rw_ak_push_should_suppress_cmd(rw_anisette_configured_url() != nil, cmd)) {
+			bool ani_on = (rw_anisette_configured_url() != nil);
+			bool self2fa = rw_self_2fa_enabled();
+			if (rw_ak_push_should_suppress_cmd_ex(ani_on, self2fa, cmd)) {
 				if (__atomic_fetch_add(&g_ak_push_suppress_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
-					rw_log("unixnu_auth[akd]: suppress 2FA login-code push cmd=%llu (non-SEP adid unavailable)\n",
+					rw_log("unixnu_auth[akd]: suppress 2FA login-code push cmd=%llu (self-2FA disabled)\n",
 					    (unsigned long long)cmd);
 				}
-				rw_gsa_diag_append("push_suppress", "akd/push/login_code", "none", 0, 1);
+				rw_gsa_diag_append("push_suppress", "akd/push/login_code", "disabled", 0, 1);
 				return NO;
+			}
+			if (ani_on && self2fa && cmd == RW_AK_PUSH_CMD_LOGIN_CODE) {
+				if (__atomic_fetch_add(&g_ak_push_allow_log_cnt, 1, __ATOMIC_RELAXED) < 16) {
+					rw_log("unixnu_auth[akd]: allow 2FA login-code push cmd=%llu (self-2FA active)\n",
+					    (unsigned long long)cmd);
+				}
+				rw_gsa_diag_append("push_allow", "akd/push/login_code", "self_2fa", 200, 1);
 			}
 		}
 	}
@@ -9925,7 +10053,7 @@ rw_nac_bridge_sign(const rw_nac_signer_conf_t *conf, NSData *body)
 	if (fd < 0) {
 		return nil;
 	}
-	rw_configure_loopback_socket(fd, 2000, 8000);
+	rw_configure_loopback_socket(fd, 2000, 50000);
 
 	struct sockaddr_in addr;
 	memset(&addr, 0, sizeof(addr));
@@ -9943,7 +10071,7 @@ rw_nac_bridge_sign(const rw_nac_signer_conf_t *conf, NSData *body)
 		return nil;
 	}
 	rw_set_sock_timeout_ms(fd, SO_SNDTIMEO, 4000);
-	rw_set_sock_timeout_ms(fd, SO_RCVTIMEO, 8000);
+	rw_set_sock_timeout_ms(fd, SO_RCVTIMEO, 50000);
 
 	uint64_t req_id = __atomic_add_fetch(&g_nac_req_seq, 1ULL, __ATOMIC_RELAXED);
 	NSString *nonceStr = [NSString stringWithUTF8String:conf->nonce];
@@ -10263,6 +10391,225 @@ hook_aa_absinthe_signer_sig(id self, SEL _cmd, NSData *data, void (^completion)(
 }
 
 /*
+ * Phase B: Clean Settings Sign-Out hooks (Preferences / appleaccountd only).
+ * Adapted from tiann/iauth & nx789j inject_store26:
+ * Non-SEP hardware has no backupd or Find My Activation Lock; several absent dataclass
+ * daemons cause Settings sign-out to fail with AAError -11/-12 or stall for minutes.
+ */
+static void (*orig_aa_so_start)(id, SEL, id, id);
+static void
+hook_aa_so_start(id self, SEL _cmd, id acct, id comp)
+{
+	rw_log("unixnu_auth[%s]: SignOut signOutAppleAccount:start\n", g_proc);
+	{
+		char dln[160];
+		int dn = snprintf(dln, sizeof(dln), "[%s] SignOut signOutAppleAccount:start\n", g_proc);
+		if (dn > 0) rw_gsa_diag_write_line(dln, (size_t)dn < sizeof(dln) ? (size_t)dn : sizeof(dln) - 1u);
+	}
+	void (^origCb)(BOOL, NSError *) = comp;
+	void (^wrap)(BOOL, NSError *) = ^(BOOL ok, NSError *err) {
+		const char *edom = (err != nil && err.domain != nil && err.domain.UTF8String != NULL)
+		    ? err.domain.UTF8String : "none";
+		rw_log("unixnu_auth[%s]: SignOut signOutAppleAccount:done ok=%d err=%s:%ld\n",
+		    g_proc, ok ? 1 : 0, edom, err != nil ? (long)err.code : 0L);
+		{
+			char dln[192];
+			int dn = snprintf(dln, sizeof(dln), "[%s] SignOut signOutAppleAccount:done ok=%d err=%s:%ld\n",
+			    g_proc, ok ? 1 : 0, edom, err != nil ? (long)err.code : 0L);
+			if (dn > 0) rw_gsa_diag_write_line(dln, (size_t)dn < sizeof(dln) ? (size_t)dn : sizeof(dln) - 1u);
+		}
+		if (origCb != nil) {
+			origCb(ok, err);
+		}
+	};
+	void (*orig_fn)(id, SEL, id, id) = __atomic_load_n(&orig_aa_so_start, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, acct, wrap);
+	}
+}
+
+static void (*orig_aaui_completed_restore)(id, SEL, id);
+static void
+hook_aaui_completed_restore(id self, SEL _cmd, id comp)
+{
+	(void)self;
+	(void)_cmd;
+	rw_log("unixnu_auth[%s]: SignOut _completedRestoreFromiCloud -> YES (no backupd)\n", g_proc);
+	{
+		char dln[160];
+		int dn = snprintf(dln, sizeof(dln), "[%s] SignOut _completedRestoreFromiCloud -> YES\n", g_proc);
+		if (dn > 0) rw_gsa_diag_write_line(dln, (size_t)dn < sizeof(dln) ? (size_t)dn : sizeof(dln) - 1u);
+	}
+	void (^cb)(BOOL) = comp;
+	if (cb != nil) {
+		cb(YES);
+	}
+}
+
+static void (*orig_aaui_conv_completed_restore)(id, SEL, id);
+static void
+hook_aaui_conv_completed_restore(id self, SEL _cmd, id comp)
+{
+	(void)self;
+	(void)_cmd;
+	rw_log("unixnu_auth[%s]: SignOut conv._completedRestoreFromiCloud -> YES\n", g_proc);
+	{
+		char dln[160];
+		int dn = snprintf(dln, sizeof(dln), "[%s] SignOut conv._completedRestoreFromiCloud -> YES\n", g_proc);
+		if (dn > 0) rw_gsa_diag_write_line(dln, (size_t)dn < sizeof(dln) ? (size_t)dn : sizeof(dln) - 1u);
+	}
+	void (^cb)(BOOL) = comp;
+	if (cb != nil) {
+		cb(YES);
+	}
+}
+
+static BOOL (*orig_aaui_dls_state_known)(id, SEL);
+static uint32_t g_dls_known_log_cnt = 0u;
+static BOOL
+hook_aaui_dls_state_known(id self, SEL _cmd)
+{
+	BOOL (*orig_fn)(id, SEL) = __atomic_load_n(&orig_aaui_dls_state_known, __ATOMIC_ACQUIRE);
+	BOOL orig = (orig_fn != NULL) ? orig_fn(self, _cmd) : NO;
+	if (!orig && __atomic_fetch_add(&g_dls_known_log_cnt, 1u, __ATOMIC_RELAXED) < 6u) {
+		rw_log("unixnu_auth[%s]: AAUIDeviceLocatorService.isStateKnown orig=0 -> YES\n", g_proc);
+		char dln[160];
+		int dn = snprintf(dln, sizeof(dln), "[%s] AAUIDeviceLocatorService.isStateKnown orig=0 -> YES\n", g_proc);
+		if (dn > 0) rw_gsa_diag_write_line(dln, (size_t)dn < sizeof(dln) ? (size_t)dn : sizeof(dln) - 1u);
+	}
+	return YES;
+}
+
+static BOOL (*orig_aaui_dls_enabled)(id, SEL);
+static uint32_t g_dls_en_log_cnt = 0u;
+static BOOL
+hook_aaui_dls_enabled(id self, SEL _cmd)
+{
+	BOOL (*orig_fn)(id, SEL) = __atomic_load_n(&orig_aaui_dls_enabled, __ATOMIC_ACQUIRE);
+	BOOL en = (orig_fn != NULL) ? orig_fn(self, _cmd) : NO;
+	if (__atomic_fetch_add(&g_dls_en_log_cnt, 1u, __ATOMIC_RELAXED) < 6u) {
+		rw_log("unixnu_auth[%s]: AAUIDeviceLocatorService.isEnabled orig=%d -> NO\n",
+		    g_proc, en ? 1 : 0);
+		char dln[160];
+		int dn = snprintf(dln, sizeof(dln), "[%s] AAUIDeviceLocatorService.isEnabled orig=%d -> NO\n",
+		    g_proc, en ? 1 : 0);
+		if (dn > 0) rw_gsa_diag_write_line(dln, (size_t)dn < sizeof(dln) ? (size_t)dn : sizeof(dln) - 1u);
+	}
+	return NO;
+}
+
+static BOOL (*orig_aa_better_signout)(id, SEL);
+static BOOL
+hook_aa_better_signout(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return NO;
+}
+
+static BOOL (*orig_aaui_signout_redesign)(id, SEL);
+static BOOL
+hook_aaui_signout_redesign(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return NO;
+}
+
+static id (*orig_aaui_so_dataclass_opts)(id, SEL);
+static id
+hook_aaui_so_dataclass_opts(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return @{};
+}
+
+static BOOL (*orig_acd_can_remove)(id, SEL, id, id, NSError *__autoreleasing *);
+static BOOL
+hook_acd_can_remove(id self, SEL _cmd, id account, id store, NSError *__autoreleasing *error)
+{
+	NSError *localErr = nil;
+	BOOL (*orig_fn)(id, SEL, id, id, NSError *__autoreleasing *) =
+	    __atomic_load_n(&orig_acd_can_remove, __ATOMIC_ACQUIRE);
+	BOOL ok = (orig_fn != NULL) ? orig_fn(self, _cmd, account, store, &localErr) : YES;
+	if (!ok && localErr != nil) {
+		const char *acctTypeC = NULL;
+		if (account != nil && [account respondsToSelector:sel_registerName("accountType")]) {
+			id at = ((id (*)(id, SEL))objc_msgSend)(account, sel_registerName("accountType"));
+			if (at != nil && [at respondsToSelector:sel_registerName("identifier")]) {
+				id ident = ((id (*)(id, SEL))objc_msgSend)(at, sel_registerName("identifier"));
+				if ([ident isKindOfClass:[NSString class]]) {
+					acctTypeC = [(NSString *)ident UTF8String];
+				}
+			}
+		}
+		const char *domC = (localErr.domain != nil) ? localErr.domain.UTF8String : NULL;
+		long code = (long)localErr.code;
+		if (rw_acd_should_allow_remove_override(acctTypeC, domC, code)) {
+			char dln[192];
+			int dn = snprintf(dln, sizeof(dln),
+			    "[%s] ACDAccountNotifier.canRemoveAccount override AppleAccount ACErrorDeniedByPlugin(17) -> YES\n",
+			    g_proc);
+			if (dn > 0) rw_gsa_diag_write_line(dln, (size_t)dn < sizeof(dln) ? (size_t)dn : sizeof(dln) - 1u);
+			if (error != NULL) {
+				*error = nil;
+			}
+			return YES;
+		}
+	}
+	if (error != NULL) {
+		*error = localErr;
+	}
+	return ok;
+}
+
+/*
+ * Phase B: Prevent Settings "Signing in..." 180s hang on IDSSignInController
+ * when iMessage/FaceTime APNs registration is unavailable during zero-VM login.
+ */
+static double (*orig_ids_signin_timeout)(id, SEL);
+static double
+hook_ids_signin_timeout(id self, SEL _cmd)
+{
+	double (*orig_fn)(id, SEL) = __atomic_load_n(&orig_ids_signin_timeout, __ATOMIC_ACQUIRE);
+	double orig = (orig_fn != NULL) ? orig_fn(self, _cmd) : 5.0;
+	return (orig > 5.0 || orig <= 0.0) ? 5.0 : orig;
+}
+
+static void (*orig_ids_signin_cred)(id, SEL, id, id, unsigned long long, BOOL, id);
+static void
+hook_ids_signin_cred(id self, SEL _cmd, id user, id cred, unsigned long long svc, BOOL waitReg, id comp)
+{
+	if (waitReg) {
+		char dln[160];
+		int dn = snprintf(dln, sizeof(dln), "[%s] IDSSignInController svc=%llu waitReg=1 -> NO\n", g_proc, svc);
+		if (dn > 0) rw_gsa_diag_write_line(dln, (size_t)dn < sizeof(dln) ? (size_t)dn : sizeof(dln) - 1u);
+	}
+	void (*orig_fn)(id, SEL, id, id, unsigned long long, BOOL, id) =
+	    __atomic_load_n(&orig_ids_signin_cred, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, user, cred, svc, NO, comp);
+	}
+}
+
+static void (*orig_ids_signin_user)(id, SEL, id, unsigned long long, BOOL, id);
+static void
+hook_ids_signin_user(id self, SEL _cmd, id user, unsigned long long svc, BOOL waitReg, id comp)
+{
+	if (waitReg) {
+		char dln[160];
+		int dn = snprintf(dln, sizeof(dln), "[%s] IDSSignInController(noCred) svc=%llu waitReg=1 -> NO\n", g_proc, svc);
+		if (dn > 0) rw_gsa_diag_write_line(dln, (size_t)dn < sizeof(dln) ? (size_t)dn : sizeof(dln) - 1u);
+	}
+	void (*orig_fn)(id, SEL, id, unsigned long long, BOOL, id) =
+	    __atomic_load_n(&orig_ids_signin_user, __ATOMIC_ACQUIRE);
+	if (orig_fn != NULL) {
+		orig_fn(self, _cmd, user, svc, NO, comp);
+	}
+}
+
+/*
  * AppleAccount (Preferences / appleaccountd / accountsd):
  * 23G90 -[AAURLSessionContext _additionalAbsintheHeadersForData:withFlowID:completion:] (0x1b950dfd0)
  * runs in-process static NAC _KxmB0CKvgWt (fails -42184) and its callback (0x1b950e0b8) injects
@@ -10469,6 +10816,30 @@ hook_aa_login_acct_url_req(id self, SEL _cmd)
 	id (*orig_fn)(id, SEL) = __atomic_load_n(&orig_aa_login_acct_url_req, __ATOMIC_ACQUIRE);
 	id reqObj = orig_fn != NULL ? orig_fn(self, _cmd) : nil;
 	return rw_align_aa_token_exchange_req(reqObj, "AALoginAccountReq");
+}
+
+static id (*orig_lakitu_url_req)(id, SEL);
+static id
+hook_lakitu_url_req(id self, SEL _cmd)
+{
+	id (*orig_fn)(id, SEL) = __atomic_load_n(&orig_lakitu_url_req, __ATOMIC_ACQUIRE);
+	id reqObj = orig_fn != NULL ? orig_fn(self, _cmd) : nil;
+	if (!g_is_sbd || reqObj == nil || rw_anisette_configured_url() == nil ||
+	    ![reqObj isKindOfClass:[NSURLRequest class]]) {
+		return reqObj;
+	}
+	NSString *reqUrlStr = [(NSURLRequest *)reqObj URL].absoluteString;
+	if (reqUrlStr == nil || !rw_url_is_icloud_host(reqUrlStr.UTF8String)) {
+		return reqObj;
+	}
+	NSMutableURLRequest *mreq = [reqObj isKindOfClass:[NSMutableURLRequest class]]
+	    ? (NSMutableURLRequest *)reqObj
+	    : [(NSURLRequest *)reqObj mutableCopy];
+	if (mreq == nil) {
+		return reqObj;
+	}
+	rw_apply_gsa_identity_to_mreq(mreq, nil, "LakituReq");
+	return mreq;
 }
 
 static id
@@ -10947,7 +11318,28 @@ install_anisette_hooks(void)
 	static bool done_aa_get_tok = false;
 	static bool done_aa_base_req = false;
 	static bool done_aa_add_devid = false;
+	static bool done_akd_codegen = false;
+	static bool done_aa_so_ctrl = false;
+	static bool done_aaui_so_del = false;
+	static bool done_aaui_conv_del = false;
+	static bool done_aaui_dls = false;
+	static bool done_aa_ff = false;
+	static bool done_aaui_ff = false;
+	static bool done_aaui_so_ui = false;
+	static bool done_ids_signin = false;
+	static bool done_acd_can_rm = false;
+	static bool done_lakitu_req = false;
 
+	if (g_is_akd && !done_akd_codegen && objc_getClass("AKAppleIDCodeGenerator") != Nil) {
+		done_akd_codegen = true;
+		if (rw_hook_method("AKAppleIDCodeGenerator", "generateLoginCode:",
+		        true, (IMP)hook_ak_generate_login_code, (IMP *)&orig_ak_generate_login_code)) {
+			rw_record_boot_hooks(RW_GRP_AK_APS, 1);
+			if (g_store_verbose) {
+				rw_log("unixnu_auth[akd]: +[AKAppleIDCodeGenerator generateLoginCode:] self-2FA hook armed\n");
+			}
+		}
+	}
 	if (g_is_akd && !done_akd_aps && objc_getClass("AKAppleIDPushHelperService") != Nil) {
 		done_akd_aps = true;
 		int pcnt = 0;
@@ -10967,7 +11359,7 @@ install_anisette_hooks(void)
 		}
 	}
 	if (rw_proc_wants_baa_hooks(g_proc)) {
-		if (!done_ak_aps_str && objc_getClass("AKAppleIDPushHelperService") != Nil) {
+		if (!g_is_icloud_kc_only && !g_is_cdpd && !done_ak_aps_str && objc_getClass("AKAppleIDPushHelperService") != Nil) {
 			done_ak_aps_str = true;
 			if (rw_hook_method("AKAppleIDPushHelperService", "publicAPSTokenString",
 			        false, (IMP)hook_ak_public_aps_token_string, (IMP *)&orig_ak_public_aps_token_string)) {
@@ -11054,6 +11446,86 @@ install_anisette_hooks(void)
 			        false, (IMP)hook_aa_login_acct_parse, (IMP *)&orig_aa_login_acct_parse)) {
 				rw_record_boot_hooks(RW_GRP_AA, 1);
 			}
+		}
+	}
+	if (rw_proc_wants_signout_hooks(g_proc)) {
+		if (!done_aa_so_ctrl && objc_getClass("AASignOutFlowController") != Nil) {
+			done_aa_so_ctrl = true;
+			if (rw_hook_method("AASignOutFlowController", "signOutAppleAccount:completion:",
+			        false, (IMP)hook_aa_so_start, (IMP *)&orig_aa_so_start)) {
+				rw_record_boot_hooks(RW_GRP_AA, 1);
+			}
+		}
+		if (!done_aaui_so_del && objc_getClass("AAUISignOutFlowControllerDelegate") != Nil) {
+			done_aaui_so_del = true;
+			if (rw_hook_method("AAUISignOutFlowControllerDelegate", "_completedRestoreFromiCloud:",
+			        false, (IMP)hook_aaui_completed_restore, (IMP *)&orig_aaui_completed_restore)) {
+				rw_record_boot_hooks(RW_GRP_AA, 1);
+			}
+		}
+		if (!done_aaui_conv_del && objc_getClass("AAUIAccountConversionSignOutFlowControllerDelegate") != Nil) {
+			done_aaui_conv_del = true;
+			if (rw_hook_method("AAUIAccountConversionSignOutFlowControllerDelegate", "_completedRestoreFromiCloud:",
+			        false, (IMP)hook_aaui_conv_completed_restore, (IMP *)&orig_aaui_conv_completed_restore)) {
+				rw_record_boot_hooks(RW_GRP_AA, 1);
+			}
+		}
+		if (!done_aaui_dls && objc_getClass("AAUIDeviceLocatorService") != Nil) {
+			done_aaui_dls = true;
+			int dcnt = 0;
+			dcnt += rw_hook_method("AAUIDeviceLocatorService", "isStateKnown",
+			    false, (IMP)hook_aaui_dls_state_known, (IMP *)&orig_aaui_dls_state_known) ? 1 : 0;
+			dcnt += rw_hook_method("AAUIDeviceLocatorService", "isEnabled",
+			    false, (IMP)hook_aaui_dls_enabled, (IMP *)&orig_aaui_dls_enabled) ? 1 : 0;
+			rw_record_boot_hooks(RW_GRP_AA, dcnt);
+		}
+		if (!done_aa_ff && objc_getClass("AAFeatureFlags") != Nil) {
+			done_aa_ff = true;
+			if (rw_hook_method("AAFeatureFlags", "isBetterSignOutEnabled",
+			        true, (IMP)hook_aa_better_signout, (IMP *)&orig_aa_better_signout)) {
+				rw_record_boot_hooks(RW_GRP_AA, 1);
+			}
+		}
+		if (!done_aaui_ff && objc_getClass("AAUIFeatureFlags") != Nil) {
+			done_aaui_ff = true;
+			if (rw_hook_method("AAUIFeatureFlags", "isSignOutRedesignEnabled",
+			        true, (IMP)hook_aaui_signout_redesign, (IMP *)&orig_aaui_signout_redesign)) {
+				rw_record_boot_hooks(RW_GRP_AA, 1);
+			}
+		}
+		if (!done_aaui_so_ui && objc_getClass("AAUISignOutController") != Nil) {
+			done_aaui_so_ui = true;
+			if (rw_hook_method("AAUISignOutController", "_dataclassOptions",
+			        false, (IMP)hook_aaui_so_dataclass_opts, (IMP *)&orig_aaui_so_dataclass_opts)) {
+				rw_record_boot_hooks(RW_GRP_AA, 1);
+			}
+		}
+		if (g_is_preferences && !done_ids_signin && objc_getClass("IDSSignInController") != Nil) {
+			done_ids_signin = true;
+			int icnt = 0;
+			icnt += rw_hook_method("IDSSignInController", "signInTimeout",
+			    false, (IMP)hook_ids_signin_timeout, (IMP *)&orig_ids_signin_timeout) ? 1 : 0;
+			icnt += rw_hook_method("IDSSignInController",
+			    "signInUsername:withProvidedCredential:onService:waitUntilRegistered:completion:",
+			    false, (IMP)hook_ids_signin_cred, (IMP *)&orig_ids_signin_cred) ? 1 : 0;
+			icnt += rw_hook_method("IDSSignInController",
+			    "signInUsername:onService:waitUntilRegistered:withCompletion:",
+			    false, (IMP)hook_ids_signin_user, (IMP *)&orig_ids_signin_user) ? 1 : 0;
+			rw_record_boot_hooks(RW_GRP_AA, icnt);
+		}
+	}
+	if (g_is_accountsd && !done_acd_can_rm && objc_getClass("ACDAccountNotifier") != Nil) {
+		done_acd_can_rm = true;
+		if (rw_hook_method("ACDAccountNotifier", "canRemoveAccount:inStore:error:",
+		        false, (IMP)hook_acd_can_remove, (IMP *)&orig_acd_can_remove)) {
+			rw_record_boot_hooks(RW_GRP_AA, 1);
+		}
+	}
+	if (g_is_sbd && !done_lakitu_req && objc_getClass("LakituRequest") != Nil) {
+		done_lakitu_req = true;
+		if (rw_hook_method("LakituRequest", "urlRequest",
+		        false, (IMP)hook_lakitu_url_req, (IMP *)&orig_lakitu_url_req)) {
+			rw_record_boot_hooks(RW_GRP_AA, 1);
 		}
 	}
 	if (rw_proc_wants_icloud_identity_align(g_proc) && !g_is_cloudd) {
@@ -11299,7 +11771,9 @@ install_anisette_hooks(void)
 	}
 	if (g_is_preferences && done_aa_prov && done_aa_abs && done_aa_nac && done_aa_login_diag &&
 	    done_aa_ld_req && done_aa_la_req && done_aa_ctx_hdr && done_aa_resp_diag &&
-	    done_baa_dev && done_apc && done_req_ani) {
+	    done_baa_dev && done_apc && done_req_ani &&
+	    done_aa_so_ctrl && done_aaui_so_del && done_aaui_dls &&
+	    done_aa_ff && done_aaui_ff && done_aaui_so_ui && done_ids_signin) {
 		__atomic_store_n(&g_pref_all_done, 1, __ATOMIC_RELEASE);
 	}
 	if (g_is_akd && done_akd_aps && done_ak_aps_str && done_baa_dev && done_baa_signer && done_baa_data &&
@@ -11595,6 +12069,80 @@ rw_dd_collect_safe_key_csv(NSArray *keys, bool (*filter_fn)(const char *))
 
 static void rw_dd_capture_buy_resp_diag(NSData *data, long httpStatus);
 
+static pthread_mutex_t g_fp_enroll_trig_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_fp_enroll_done_dsid = 0ULL;
+static uint64_t g_fp_enroll_last_dsid = 0ULL;
+static int64_t g_fp_enroll_last_ms = 0LL;
+
+static void
+rw_fp_maybe_trigger_auto_enroll(uint64_t dsid, NSString *xToken, NSString *buyHost, NSString *storefront)
+{
+	NSString *baseStr = rw_anisette_configured_url();
+	bool loopback = (baseStr != nil && rw_anisette_is_loopback_url(baseStr.UTF8String));
+	bool armed = (access(UNIXNU_FP_ARMED_MARKER_PATH, F_OK) == 0);
+	bool has_tok = (xToken != nil && xToken.length > 0 && xToken.length <= 4096);
+	int64_t now_ms = rw_monotonic_ms();
+
+	pthread_mutex_lock(&g_fp_enroll_trig_mu);
+	bool go = rw_fp_should_auto_enroll(
+	    g_is_appstored, loopback, armed, dsid, has_tok,
+	    g_fp_enroll_done_dsid, g_fp_enroll_last_dsid, now_ms, g_fp_enroll_last_ms);
+	if (go) {
+		g_fp_enroll_last_dsid = dsid;
+		g_fp_enroll_last_ms = now_ms;
+	}
+	pthread_mutex_unlock(&g_fp_enroll_trig_mu);
+	if (!go) {
+		return;
+	}
+
+	NSString *baseCopy = [baseStr copy];
+	NSString *tokCopy = [xToken copy];
+	NSString *sfCopy = (storefront != nil && storefront.length > 0) ? [storefront copy] : nil;
+	char podBuf[16] = "";
+	if (buyHost != nil && buyHost.UTF8String != NULL) {
+		rw_dd_extract_pod_tag(buyHost.UTF8String, podBuf, sizeof(podBuf));
+	}
+	NSString *podCopy = (podBuf[0] != '\0' && strcmp(podBuf, "none") != 0)
+	    ? [NSString stringWithUTF8String:podBuf] : nil;
+
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+		@autoreleasepool {
+			NSString *trimmed = [baseCopy stringByTrimmingCharactersInSet:
+			    [NSCharacterSet characterSetWithCharactersInString:@"/"]];
+			NSURL *url = [NSURL URLWithString:[trimmed stringByAppendingString:@"/v1/fairplay/auto_enroll"]];
+			if (url == nil) return;
+
+			NSMutableDictionary *payload = [@{
+				@"dsid": @(dsid),
+				@"x_token": tokCopy,
+			} mutableCopy];
+			if (podCopy.length > 0) payload[@"pod"] = podCopy;
+			if (sfCopy.length > 0) payload[@"storefront"] = sfCopy;
+			NSData *body = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+			if (body.length == 0) return;
+
+			NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+			req.HTTPMethod = @"POST";
+			req.HTTPBody = body;
+			[req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+			[req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+
+			long status = 0;
+			NSData *resp = rw_sync_http_request(rw_sapd_session(), req, 28, 16384u, &status, NULL);
+			if (status == 200 || status == 409) {
+				pthread_mutex_lock(&g_fp_enroll_trig_mu);
+				g_fp_enroll_done_dsid = dsid;
+				pthread_mutex_unlock(&g_fp_enroll_trig_mu);
+			}
+			rw_log("unixnu_auth[appstored]: zero-VM fp auto_enroll dsid=%llu pod=%.12s http=%ld bytes=%lu\n",
+			    (unsigned long long)dsid,
+			    podCopy != nil ? podCopy.UTF8String : "default",
+			    status, (unsigned long)resp.length);
+		}
+	});
+}
+
 static void
 rw_dd_capture_request_headers(id req)
 {
@@ -11772,7 +12320,14 @@ rw_dd_capture_request_headers(id req)
 			rw_dd_set_header_ci(g_dd_win_buy_all_hdrs, k, [v copy]);
 		}
 	}
+	uint64_t snapEnrollDsid = g_dd_dsid;
+	NSString *snapEnrollTok = (g_dd_buy_xtoken.length > 0) ? g_dd_buy_xtoken : g_dd_xtoken;
+	NSString *snapEnrollHost = g_dd_buy_host;
+	NSString *snapEnrollSf = g_dd_storefront;
 	pthread_mutex_unlock(&g_dd_cache_mu);
+	if (isBuyHost && snapEnrollDsid > 0ULL && snapEnrollTok.length > 0) {
+		rw_fp_maybe_trigger_auto_enroll(snapEnrollDsid, snapEnrollTok, snapEnrollHost, snapEnrollSf);
+	}
 }
 
 static void
@@ -14205,6 +14760,26 @@ hook_cdpd_post_followup(id self, SEL _cmd, id fctx, void (^completion)(BOOL, NSE
 	}
 }
 
+/* CDPDFollowUpController: B32@0:8@"CDPFollowUpContext"16^@"NSError"24 */
+static BOOL (*orig_cdpd_fu_post_item)(id, SEL, id, NSError **);
+static BOOL
+hook_cdpd_fu_post_item(id self, SEL _cmd, id fctx, NSError **error)
+{
+	if (rw_cdpd_should_short_circuit(g_is_cdpd, rw_cdpd_guard_is_enabled(),
+	        RW_CDPD_OP_POST_FOLLOWUP, false)) {
+		if (__atomic_fetch_add(&g_cdpd_log_cnt, 1, __ATOMIC_RELAXED) < 8) {
+			rw_log("unixnu_auth[cdpd]: CDPDFollowUpController postFollowUpItemForContext suppressed (clearFollowUp untouched)\n");
+		}
+		if (error != NULL) {
+			*error = nil;
+		}
+		return YES;
+	}
+	BOOL (*orig_fn)(id, SEL, id, NSError **) =
+	    __atomic_load_n(&orig_cdpd_fu_post_item, __ATOMIC_ACQUIRE);
+	return orig_fn != NULL ? orig_fn(self, _cmd, fctx, error) : NO;
+}
+
 /* CDPDStateMachine: B16@0:8 */
 static BOOL (*orig_cdpd_allow_enroll)(id, SEL);
 static BOOL
@@ -14247,6 +14822,11 @@ install_cdpd_hooks(void)
 		cnt += rw_hook_method("CDPDClientHandler",
 		    "postFollowUpWithContext:completion:",
 		    false, (IMP)hook_cdpd_post_followup, (IMP *)&orig_cdpd_post_followup) ? 1 : 0;
+	}
+	if (objc_getClass("CDPDFollowUpController") != Nil) {
+		cnt += rw_hook_method("CDPDFollowUpController",
+		    "postFollowUpItemForContext:error:",
+		    false, (IMP)hook_cdpd_fu_post_item, (IMP *)&orig_cdpd_fu_post_item) ? 1 : 0;
 	}
 	if (objc_getClass("CDPDStateMachine") != Nil) {
 		cnt += rw_hook_method("CDPDStateMachine",
@@ -15871,6 +16451,41 @@ rw_load_storefront(void)
 	g_storefront = (parsed != nil && parsed.length > 0) ? parsed : @DEFAULT_STOREFRONT;
 }
 
+static volatile int g_icloud_align_in_add_image = 0;
+static volatile int g_icloud_align_add_image_registered = 0;
+
+static void
+rw_icloud_align_on_add_image(const struct mach_header *mh, intptr_t slide)
+{
+	(void)mh;
+	(void)slide;
+	if (__atomic_load_n(&g_icloud_align_in_add_image, __ATOMIC_ACQUIRE) != 0) {
+		return;
+	}
+	if (objc_getClass("AKAppleIDSession") == Nil && objc_getClass("AARequest") == Nil) {
+		return;
+	}
+	if (__atomic_exchange_n(&g_icloud_align_in_add_image, 1, __ATOMIC_ACQ_REL) != 0) {
+		return;
+	}
+	install_anisette_hooks();
+	__atomic_store_n(&g_icloud_align_in_add_image, 0, __ATOMIC_RELEASE);
+}
+
+static void
+rw_icloud_align_register_add_image_if_needed(void)
+{
+	if (objc_getClass("AKAppleIDSession") != Nil && objc_getClass("AARequest") != Nil) {
+		return;
+	}
+	if (__atomic_exchange_n(&g_icloud_align_add_image_registered, 1, __ATOMIC_ACQ_REL) != 0) {
+		return;
+	}
+	__atomic_store_n(&g_icloud_align_in_add_image, 1, __ATOMIC_RELEASE);
+	_dyld_register_func_for_add_image(rw_icloud_align_on_add_image);
+	__atomic_store_n(&g_icloud_align_in_add_image, 0, __ATOMIC_RELEASE);
+}
+
 __attribute__((constructor))
 static void
 unixnu_apple_auth_store_init(void)
@@ -15901,6 +16516,7 @@ unixnu_apple_auth_store_init(void)
 	g_is_installd = (strcmp(g_proc, "installd") == 0 || strcmp(g_proc, "installcoordinationd") == 0);
 	g_is_cdpd = (strcmp(g_proc, "cdpd") == 0);
 	g_is_cloudd = rw_proc_is_cloudd_only(g_proc);
+	g_is_sbd = (strcmp(g_proc, "com.apple.sbd") == 0);
 	g_is_icloud_kc_only = rw_proc_is_icloud_kc_only(g_proc);
 	if (access(UNIXNU_AUTH_DISABLE_SENTINEL, F_OK) == 0) {
 		g_disabled = true;
@@ -15932,6 +16548,8 @@ unixnu_apple_auth_store_init(void)
 		g_needs_kc_compat = true;
 		install_akd_kc_hooks();
 		install_cdpd_hooks();
+		install_anisette_hooks();
+		rw_icloud_align_register_add_image_if_needed();
 		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
 			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
 			rw_log("unixnu_auth[cdpd]: loaded (cdpd_guard=1 hooks=%s)\n", hooks_buf);
@@ -15944,6 +16562,11 @@ unixnu_apple_auth_store_init(void)
 		if (g_is_cloudd) {
 			install_cloudd_compat_hooks();
 			rw_cloudd_register_add_image_if_needed();
+		}
+		bool icloud_align = rw_proc_wants_icloud_identity_align(g_proc) && !g_is_cloudd;
+		if (icloud_align) {
+			install_anisette_hooks();
+			rw_icloud_align_register_add_image_if_needed();
 		}
 		if (rw_store_should_log_boot_banner(false, false, g_store_verbose)) {
 			rw_format_boot_hooks(hooks_buf, sizeof(hooks_buf));
