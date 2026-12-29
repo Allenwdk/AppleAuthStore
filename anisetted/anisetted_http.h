@@ -1124,7 +1124,7 @@ fuxi_ani_dns_should_try_public_fallback(size_t sys_good_count, bool has_fake_ip,
 #define FUXI_ANI_PLATFORM_PATH        "/private/var/db/unixnu-auth/adi_platform.txt"
 #define FUXI_ANI_PLATFORM_MAX_BYTES   64LL
 #define FUXI_ANI_PROV_CLIENT_INFO_MAC "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
-#define FUXI_ANI_PROV_CLIENT_INFO_IOS "<iPhone18,2> <iPhone OS;27.0.1;24A446> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+#define FUXI_ANI_PROV_CLIENT_INFO_IOS "<iPhone18,3> <iPhone OS;27.0.1;24A446> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
 
 typedef enum {
     FUXI_ANI_PLAT_MAC    = 1,
@@ -1170,6 +1170,65 @@ fuxi_ani_parse_platform_flag(const char *raw, size_t len)
         return FUXI_ANI_PLAT_IPHONE;
     }
     return FUXI_ANI_PLAT_IPHONE;
+}
+
+static inline bool
+fuxi_ani_is_token_char(unsigned char c, bool allow_space)
+{
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+        (c >= '0' && c <= '9') || c == ',' || c == '.' ||
+        c == '_' || c == '-' || c == '+') {
+        return true;
+    }
+    return allow_space && c == ' ';
+}
+
+static inline bool
+fuxi_ani_validate_ci_field(const char *s, size_t max_len, bool allow_space)
+{
+    if (s == NULL || s[0] == '\0') {
+        return false;
+    }
+    size_t len = strlen(s);
+    if (len == 0u || len > max_len) {
+        return false;
+    }
+    if (allow_space && (s[0] == ' ' || s[len - 1u] == ' ')) {
+        return false;
+    }
+    for (size_t i = 0u; i < len; i++) {
+        if (!fuxi_ani_is_token_char((unsigned char)s[i], allow_space)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static inline bool
+fuxi_ani_format_ios_client_info(const char *product,
+                                const char *os_name,
+                                const char *os_ver,
+                                const char *build,
+                                char *out,
+                                size_t out_cap)
+{
+    if (out == NULL || out_cap == 0u) {
+        return false;
+    }
+    bool ok = fuxi_ani_validate_ci_field(product, 48u, false) &&
+              fuxi_ani_validate_ci_field(os_name, 32u, true) &&
+              fuxi_ani_validate_ci_field(os_ver, 24u, false) &&
+              fuxi_ani_validate_ci_field(build, 24u, false);
+    if (ok) {
+        int n = snprintf(out, out_cap,
+                         "<%s> <%s;%s;%s> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
+                         product, os_name, os_ver, build);
+        if (n > 0 && (size_t)n < out_cap) {
+            return true;
+        }
+    }
+    (void)snprintf(out, out_cap, "%s", FUXI_ANI_PROV_CLIENT_INFO_IOS);
+    return false;
 }
 
 static inline const char *

@@ -174,6 +174,7 @@ def main() -> None:
         str(ipa_lib),
         str(unicorn_lib),
         '-framework', 'Foundation',
+        '-framework', 'IOKit',
         '-framework', 'Security',
         '-lz', '-lpthread',
         '-o', str(out),

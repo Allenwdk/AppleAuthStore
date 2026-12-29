@@ -75,6 +75,70 @@
 static volatile sig_atomic_t g_stop = 0;
 static os_log_t g_log = NULL;
 
+static std::string
+read_sysctl_string(const char *name, size_t max_len)
+{
+    if (name == NULL || max_len == 0u) {
+        return "";
+    }
+    size_t sz = 0u;
+    if (sysctlbyname(name, NULL, &sz, NULL, 0) != 0 || sz == 0u || sz > max_len + 1u) {
+        return "";
+    }
+    std::string buf(sz, '\0');
+    if (sysctlbyname(name, buf.data(), &sz, NULL, 0) != 0) {
+        return "";
+    }
+    size_t end = strnlen(buf.data(), sz);
+    buf.resize(end);
+    return buf;
+}
+
+static const char *
+runtime_client_info_for_platform(fuxi_ani_platform_t plat)
+{
+    if (plat != FUXI_ANI_PLAT_IPHONE) {
+        return FUXI_ANI_PROV_CLIENT_INFO_MAC;
+    }
+    static dispatch_once_t once;
+    static char s_ios_ci[256];
+    dispatch_once(&once, ^{
+        std::string product = read_sysctl_string("hw.product", 48u);
+        if (product.empty()) {
+            product = read_sysctl_string("hw.machine", 48u);
+        }
+        std::string os_name;
+        std::string os_ver;
+        std::string build;
+        @autoreleasepool {
+            NSDictionary *sv = [NSDictionary dictionaryWithContentsOfFile:@"/System/Library/CoreServices/SystemVersion.plist"];
+            if ([sv isKindOfClass:[NSDictionary class]]) {
+                NSString *pn = sv[@"ProductName"];
+                NSString *pv = sv[@"ProductVersion"];
+                NSString *pb = sv[@"ProductBuildVersion"];
+                if ([pn isKindOfClass:[NSString class]] && pn.UTF8String) os_name = pn.UTF8String;
+                if ([pv isKindOfClass:[NSString class]] && pv.UTF8String) os_ver = pv.UTF8String;
+                if ([pb isKindOfClass:[NSString class]] && pb.UTF8String) build = pb.UTF8String;
+            }
+        }
+        if (os_name.empty()) {
+            os_name = "iPhone OS";
+        }
+        if (os_ver.empty()) {
+            os_ver = read_sysctl_string("kern.osproductversion", 24u);
+        }
+        if (build.empty()) {
+            build = read_sysctl_string("kern.osversion", 24u);
+        }
+        bool dyn = fuxi_ani_format_ios_client_info(
+            product.c_str(), os_name.c_str(), os_ver.c_str(), build.c_str(),
+            s_ios_ci, sizeof(s_ios_ci));
+        os_log_error(g_log, "unixnu-anisetted: runtime iOS client info (dynamic=%d): %{public}s",
+                     dyn ? 1 : 0, s_ios_ci);
+    });
+    return s_ios_ci;
+}
+
 static void
 handle_signal(int sig)
 {
@@ -1036,7 +1100,7 @@ struct AnisetteState {
                              (unsigned long long)gsa_hits, otp.size(), mid.size(), routing_info.c_str());
             }
             fuxi_ani_platform_t active_plat = platform_of_profile(*profile);
-            const char *ci_str = fuxi_ani_client_info_for_platform(active_plat);
+            const char *ci_str = runtime_client_info_for_platform(active_plat);
             const char *aplat = fuxi_ani_platform_name(active_plat);
             NSMutableDictionary *d = [@{
                 @"ok": @YES,
@@ -1122,7 +1186,7 @@ struct AnisetteState {
             return dms;
         };
 
-        const char *ci_str = fuxi_ani_client_info_for_platform(target_plat);
+        const char *ci_str = runtime_client_info_for_platform(target_plat);
         NSMutableDictionary<NSString *, NSString *> *hdrs = [@{
             @"User-Agent": (target_plat == FUXI_ANI_PLAT_IPHONE) ? @"akd/1.0" : @FUXI_ANI_PROV_USER_AGENT,
             @"Content-Type": @"application/x-www-form-urlencoded",

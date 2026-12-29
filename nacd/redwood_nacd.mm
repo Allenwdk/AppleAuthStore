@@ -35,6 +35,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
+#include <IOKit/IOKitLib.h>
 
 #include "assets/apfs.h"
 #include "assets/dyld_export.h"
@@ -633,18 +634,130 @@ class IosUrlSessionHttpClient final : public http::Client {
 
 // --- Synthetic per-device hardware identity for macOS 27 AppleAccount NAC ---
 
-struct SyntheticIdentity {
-  std::string os_version = "26A434";
+struct HostPlatformInfo {
+  std::string hw_model = "iPhone18,3";
+  std::string target_type = "V57AP";
+  std::string os_version = "24A446";
   uint32_t os_revision = 199506u;
-  std::string hw_model = "Mac14,2";
+  std::array<uint8_t, 4> board_id = {0x08, 0x00, 0x00, 0x00};
+  uint32_t chip_id = 0x00008150u;
+};
+
+static std::string read_host_sysctl_str(const char* name, size_t max_len) {
+  size_t sz = 0;
+  if (sysctlbyname(name, nullptr, &sz, nullptr, 0) != 0 || sz == 0 || sz > max_len + 1) {
+    return {};
+  }
+  std::string buf(sz, '\0');
+  if (sysctlbyname(name, buf.data(), &sz, nullptr, 0) != 0) {
+    return {};
+  }
+  buf.resize(strnlen(buf.data(), sz));
+  return buf;
+}
+
+static bool read_host_sysctl_u32(const char* name, uint32_t& out) {
+  uint64_t v = 0;
+  size_t sz = sizeof(v);
+  if (sysctlbyname(name, &v, &sz, nullptr, 0) != 0) {
+    return false;
+  }
+  if (sz == sizeof(uint32_t)) {
+    uint32_t u32 = 0;
+    memcpy(&u32, &v, sizeof(u32));
+    out = u32;
+    return true;
+  }
+  if (sz == sizeof(uint64_t) && v <= UINT32_MAX) {
+    out = static_cast<uint32_t>(v);
+    return true;
+  }
+  return false;
+}
+
+static bool read_chosen_le4(const char* key_cstr, std::array<uint8_t, 4>& out) {
+  io_registry_entry_t chosen = IORegistryEntryFromPath(0, "IODeviceTree:/chosen");
+  if (chosen == IO_OBJECT_NULL) {
+    return false;
+  }
+  CFStringRef key = CFStringCreateWithCString(kCFAllocatorDefault, key_cstr, kCFStringEncodingUTF8);
+  bool ok = false;
+  if (key != nullptr) {
+    CFTypeRef val = IORegistryEntryCreateCFProperty(chosen, key, kCFAllocatorDefault, 0);
+    if (val != nullptr) {
+      if (CFGetTypeID(val) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)val) >= 4) {
+        const uint8_t* ptr = CFDataGetBytePtr((CFDataRef)val);
+        memcpy(out.data(), ptr, 4);
+        ok = true;
+      }
+      CFRelease(val);
+    }
+    CFRelease(key);
+  }
+  IOObjectRelease(chosen);
+  return ok;
+}
+
+static const HostPlatformInfo& host_platform_info() {
+  static dispatch_once_t once;
+  static HostPlatformInfo info;
+  dispatch_once(&once, ^{
+    std::string prod = read_host_sysctl_str("hw.product", 48);
+    if (prod.empty()) prod = read_host_sysctl_str("hw.machine", 48);
+    if (!prod.empty()) info.hw_model = prod;
+
+    // On iOS/iPadOS, hw.model holds the board config (e.g. V57AP), whereas hw.targettype is shortened (V57).
+    std::string tgt = read_host_sysctl_str("hw.model", 48);
+    if (tgt.empty()) tgt = read_host_sysctl_str("hw.targettype", 48);
+    if (!tgt.empty()) info.target_type = tgt;
+
+    std::string osv = read_host_sysctl_str("kern.osversion", 24);
+    if (!osv.empty()) info.os_version = osv;
+
+    uint32_t rev = 0;
+    if (read_host_sysctl_u32("kern.osrevision", rev) && rev != 0) {
+      info.os_revision = rev;
+    }
+
+    std::array<uint8_t, 4> bid{};
+    if (read_chosen_le4("board-id", bid)) {
+      info.board_id = bid;
+    }
+    std::array<uint8_t, 4> cid{};
+    if (read_chosen_le4("chip-id", cid)) {
+      uint32_t v = static_cast<uint32_t>(cid[0]) |
+                   (static_cast<uint32_t>(cid[1]) << 8) |
+                   (static_cast<uint32_t>(cid[2]) << 16) |
+                   (static_cast<uint32_t>(cid[3]) << 24);
+      if (v != 0) info.chip_id = v;
+    }
+  });
+  return info;
+}
+
+struct SyntheticIdentity {
+  std::string os_version = "24A446";
+  uint32_t os_revision = 199506u;
+  std::string hw_model = "iPhone18,3";
+  std::string target_type = "V57AP";
+  // APNs minting calls macOS apsd_26A434 against albert.apple.com?device=MacOS.
+  std::string apns_hw_model = "Mac14,2";
   std::string platform_uuid = "A1B2C3D4-E5F6-4789-ABCD-EF0123456789";
   std::string boot_uuid = "B2C3D4E5-F6A7-4890-BCDE-F0123456789A";
   std::string serial_number = "C02ZJ123MD";
   std::string mlb = "C0212340000123456";
-  std::array<uint8_t, 4> board_id = {0x04, 0x00, 0x00, 0x00};
+  std::array<uint8_t, 4> board_id = {0x08, 0x00, 0x00, 0x00};
+  uint32_t chip_id = 0x00008150u;
   std::array<uint8_t, 6> wifi_mac = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
   std::array<uint8_t, 8> ecid_le = {0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00};
-  std::string unique_device_id = "00008112-0011223344556677";
+  std::string unique_device_id = "00008150-0011223344556677";
+
+  static std::string format_udid(uint32_t chip_id_val, uint64_t ecid) {
+    char udid[32];
+    snprintf(udid, sizeof(udid), "%08X-%016llX",
+             chip_id_val, static_cast<unsigned long long>(ecid));
+    return udid;
+  }
 
   static std::string format_uuid_v4(const uint8_t b[16]) {
     uint8_t u[16];
@@ -661,6 +774,14 @@ struct SyntheticIdentity {
 
   static SyntheticIdentity load_or_create(const std::string& state_dir) {
     SyntheticIdentity id;
+    const HostPlatformInfo& host = host_platform_info();
+    id.hw_model = host.hw_model;
+    id.target_type = host.target_type;
+    id.os_version = host.os_version;
+    id.os_revision = host.os_revision;
+    id.board_id = host.board_id;
+    id.chip_id = host.chip_id;
+    id.unique_device_id = format_udid(id.chip_id, 0x0011223344556677ULL);
     Bytes raw;
     // Prefer redwood_anisetted's persisted ADI state.json so device UUID / hw stay unified
     if (read_file_bytes(kAdiStatePath, 65536, raw) && parse_json(raw, id)) {
@@ -751,9 +872,7 @@ struct SyntheticIdentity {
       for (int i = 0; i < 8; ++i) {
         out_id.ecid_le[i] = static_cast<uint8_t>((ecid >> (i * 8)) & 0xFFu);
       }
-      char udid[32];
-      snprintf(udid, sizeof(udid), "00008112-%016llX", static_cast<unsigned long long>(ecid));
-      out_id.unique_device_id = udid;
+      out_id.unique_device_id = format_udid(out_id.chip_id, ecid);
       return true;
     }
   }
@@ -933,7 +1052,7 @@ class Arm64NacEngine {
       if (name == "kern.osversion") answer = identity_.os_version;
       else if (name == "hw.model") answer = identity_.hw_model;
       else if (name == "hw.machine") answer = "arm64";
-      else if (name == "hw.targettype") answer = "J413";
+      else if (name == "hw.targettype") answer = identity_.target_type;
       else if (name == "kern.osrelease") answer = "27.0.0";
       else if (name == "kern.osproductversion") answer = "27.0.1";
       else if (name == "kern.ostype") answer = "Darwin";
@@ -1640,7 +1759,7 @@ class NacDaemon {
       NSString* actRand = [[NSUUID UUID] UUIDString];
       NSString* udidStr = [NSString stringWithUTF8String:ident.platform_uuid.c_str()] ?: [[NSUUID UUID] UUIDString];
       NSString* serialStr = [NSString stringWithUTF8String:ident.serial_number.c_str()] ?: @"C02ZJ123MD";
-      NSString* prodType = [NSString stringWithUTF8String:ident.hw_model.c_str()] ?: @"Mac14,2";
+      NSString* prodType = [NSString stringWithUTF8String:ident.apns_hw_model.c_str()] ?: @"Mac14,2";
       NSData* csrPemData = [NSData dataWithBytes:csr_pem.data() length:csr_pem.size()];
 
       NSDictionary* actDict = @{
@@ -1898,9 +2017,10 @@ class NacDaemon {
       SyntheticIdentity ident = SyntheticIdentity::load_or_create(state_dir_);
       engine_ = std::make_unique<Arm64NacEngine>(buf, std::move(ident));
       last_used_ms_ = monotonic_ms();
-      logf("ENGINE Unicorn ARM64 NAC ready (AppleAccount=%zu B model=%s os=%s)",
-           buf.size(), engine_->identity().hw_model.c_str(),
-           engine_->identity().os_version.c_str());
+      const SyntheticIdentity& id = engine_->identity();
+      logf("ENGINE Unicorn ARM64 NAC ready (AppleAccount=%zu B model=%s target=%s os=%s board_id=%02x%02x%02x%02x chip_id=%08X)",
+           buf.size(), id.hw_model.c_str(), id.target_type.c_str(), id.os_version.c_str(),
+           id.board_id[0], id.board_id[1], id.board_id[2], id.board_id[3], id.chip_id);
       return true;
     } catch (const std::exception& e) {
       engine_.reset();

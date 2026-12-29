@@ -251,6 +251,41 @@ int main(void) {
     assert(fuxi_ani_serial_is_valid("BAD SERIAL!", 11u) == false);
     assert(fuxi_ani_serial_is_valid(NULL, 10u) == false);
 
+    /* Dynamic iOS X-MMe-Client-Info formatting and validation */
+    char ci_buf[256];
+    assert(fuxi_ani_format_ios_client_info("iPhone18,3", "iPhone OS", "27.0.1", "24A446",
+                                           ci_buf, sizeof(ci_buf)) == true);
+    assert(strcmp(ci_buf, "<iPhone18,3> <iPhone OS;27.0.1;24A446> <com.apple.AuthKit/1 (com.apple.akd/1.0)>") == 0);
+
+    assert(fuxi_ani_format_ios_client_info("iPad16,6", "iPhone OS", "27.0.1", "24A446",
+                                           ci_buf, sizeof(ci_buf)) == true);
+    assert(strcmp(ci_buf, "<iPad16,6> <iPhone OS;27.0.1;24A446> <com.apple.AuthKit/1 (com.apple.akd/1.0)>") == 0);
+
+    /* Invalid characters, leading/trailing spaces, empty fields fall back cleanly */
+    assert(fuxi_ani_format_ios_client_info("iPhone18,3>", "iPhone OS", "27.0.1", "24A446",
+                                           ci_buf, sizeof(ci_buf)) == false);
+    assert(strcmp(ci_buf, FUXI_ANI_PROV_CLIENT_INFO_IOS) == 0);
+
+    assert(fuxi_ani_format_ios_client_info("iPhone18,3", "iPhone;OS", "27.0.1", "24A446",
+                                           ci_buf, sizeof(ci_buf)) == false);
+    assert(strcmp(ci_buf, FUXI_ANI_PROV_CLIENT_INFO_IOS) == 0);
+
+    assert(fuxi_ani_format_ios_client_info("iPhone18,3", " iPhone OS", "27.0.1", "24A446",
+                                           ci_buf, sizeof(ci_buf)) == false);
+    assert(strcmp(ci_buf, FUXI_ANI_PROV_CLIENT_INFO_IOS) == 0);
+
+    assert(fuxi_ani_format_ios_client_info("", "iPhone OS", "27.0.1", "24A446",
+                                           ci_buf, sizeof(ci_buf)) == false);
+    assert(strcmp(ci_buf, FUXI_ANI_PROV_CLIENT_INFO_IOS) == 0);
+
+    /* Small buffer returns false and NUL-terminates safely */
+    char tiny[16];
+    assert(fuxi_ani_format_ios_client_info("iPhone18,3", "iPhone OS", "27.0.1", "24A446",
+                                           tiny, sizeof(tiny)) == false);
+    assert(tiny[sizeof(tiny) - 1u] == '\0');
+    assert(fuxi_ani_format_ios_client_info("iPhone18,3", "iPhone OS", "27.0.1", "24A446",
+                                           NULL, 0u) == false);
+
     puts("PASS: test_anisetted_http");
     return 0;
 }
