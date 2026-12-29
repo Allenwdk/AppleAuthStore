@@ -569,12 +569,166 @@ test_self_2fa_and_icloud_signout_policies(void)
 	assert(rw_proc_needs_kc_compat("icloudmailagent"));
 	assert(rw_proc_needs_kc_compat("gamed"));
 	assert(rw_proc_needs_kc_compat("mstreamd"));
+	assert(rw_proc_needs_kc_compat("fmflocatord"));
+	assert(rw_proc_needs_kc_compat("findmydeviced"));
+	assert(rw_proc_needs_kc_compat("findmylocated"));
+	assert(rw_proc_needs_kc_compat("maild"));
+}
+
+static void
+test_core_dav_and_cn_icloud_alignment(void)
+{
+	assert(rw_proc_is_dav_daemon("dataaccessd"));
+	assert(rw_proc_is_dav_daemon("calaccessd"));
+	assert(!rw_proc_is_dav_daemon("accountsd"));
+	assert(!rw_proc_is_dav_daemon("fmflocatord"));
+	assert(!rw_proc_is_dav_daemon(NULL));
+
+	/* Plain .icloud.com and .icloud.com.cn */
+	assert(rw_url_is_icloud_host_policy("https://setup.icloud.com/setup/signin/v2/login"));
+	assert(rw_url_is_icloud_host_policy("https://gateway.icloud.com.cn/ckdatabase/api/client/"));
+	assert(rw_url_is_icloud_host_policy("https://p215-acsegateway.icloud.com.cn:443/v1/accounts/x"));
+	assert(!rw_url_is_icloud_host_policy("https://user@setup.icloud.com/x"));
+	assert(!rw_url_is_icloud_host_policy("https://user%40example.com@p215-contacts.icloud.com.cn:443/123/carddavhome/"));
+	assert(!rw_url_is_icloud_host_policy("http://setup.icloud.com/x"));
+	assert(!rw_url_is_icloud_host_policy("https://evilicloud.com/x"));
+	assert(!rw_url_is_icloud_host_policy("https://evilicloud.com.cn/x"));
+	assert(!rw_url_is_icloud_host_policy("https://setup.icloud.com:8443/x"));
+	assert(!rw_url_is_icloud_host_policy("https://a..icloud.com/x"));
+	assert(!rw_url_is_icloud_host_policy(NULL));
+
+	/* CoreDAV userinfo@ URLs scoped strictly to dataaccessd / calaccessd */
+	assert(rw_url_is_icloud_dav_host("https://user%40example.com@p158-contacts.icloud.com:443/12345678/carddavhome/card/"));
+	assert(rw_url_is_icloud_dav_host("https://user%40example.com@p215-contacts.icloud.com.cn:443/12345678/carddavhome/card/"));
+	assert(rw_url_is_icloud_dav_host("https://user@p215-caldav.icloud.com.cn/.well-known/caldav"));
+	assert(rw_url_is_icloud_dav_host("https://p215-contacts.icloud.com.cn:443/12345678/principal/"));
+	assert(!rw_url_is_icloud_dav_host("https://setup.icloud.com@evil.com/x"));
+	assert(!rw_url_is_icloud_dav_host("https://setup.icloud.com.cn@evil.com.cn/x"));
+	assert(!rw_url_is_icloud_dav_host("https://user:secret@p215-contacts.icloud.com.cn/x"));
+	assert(!rw_url_is_icloud_dav_host("https://a@b@p215-contacts.icloud.com.cn/x"));
+	assert(!rw_url_is_icloud_dav_host("https://@p215-contacts.icloud.com.cn/x"));
+	assert(!rw_url_is_icloud_dav_host("http://user@p215-contacts.icloud.com.cn/x"));
+	assert(!rw_url_is_icloud_dav_host("https://user@p215-contacts.icloud.com.cn:8443/x"));
+	assert(rw_url_is_icloud_host_for_proc("dataaccessd", "https://user%40example.com@p215-contacts.icloud.com.cn:443/123/carddavhome/"));
+	assert(rw_url_is_icloud_host_for_proc("calaccessd", "https://user%40example.com@p158-caldav.icloud.com:443/123/principal/"));
+	assert(!rw_url_is_icloud_host_for_proc("accountsd", "https://user%40example.com@p215-contacts.icloud.com.cn:443/123/carddavhome/"));
+}
+
+static void
+test_anisette_loopback_http_and_cache(void)
+{
+	uint16_t port = 0u;
+	char path[128];
+	assert(rw_anisette_parse_loopback_url("http://127.0.0.1:6969", &port, path, sizeof(path)));
+	assert(port == 6969u && strcmp(path, "/") == 0);
+	assert(rw_anisette_parse_loopback_url("http://LOCALHOST:6969/store?a=1", &port, path, sizeof(path)));
+	assert(port == 6969u && strcmp(path, "/store?a=1") == 0);
+	assert(!rw_anisette_parse_loopback_url("http://192.168.1.1:6969/", &port, path, sizeof(path)));
+	assert(!rw_anisette_parse_loopback_url("https://127.0.0.1:6969/", &port, path, sizeof(path)));
+	assert(!rw_anisette_parse_loopback_url("http://127.0.0.1:0/", &port, path, sizeof(path)));
+	assert(!rw_anisette_parse_loopback_url("http://127.0.0.1:6969/bad#frag", &port, path, sizeof(path)));
+
+	const char *ok_resp = "HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"status\":0}\n";
+	long st = 0L;
+	size_t boff = 0u, blen = 0u;
+	assert(rw_http1_parse_response((const uint8_t *)ok_resp, strlen(ok_resp), &st, &boff, &blen));
+	assert(st == 200L && blen == 13u && memcmp(ok_resp + boff, "{\"status\":0}\n", 13u) == 0);
+	const char *te_resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+	assert(!rw_http1_parse_response((const uint8_t *)te_resp, strlen(te_resp), &st, &boff, &blen));
+	const char *short_resp = "HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\nhi";
+	assert(!rw_http1_parse_response((const uint8_t *)short_resp, strlen(short_resp), &st, &boff, &blen));
+
+	assert(rw_anisette_should_retry_connect_ex(true, 0L, 0, false));
+	assert(rw_anisette_should_retry_connect_ex(true, 0L, 24, false));
+	assert(!rw_anisette_should_retry_connect_ex(true, 0L, 25, false));
+	assert(rw_anisette_should_retry_connect_ex(true, 0L, 2, true));
+	assert(!rw_anisette_should_retry_connect_ex(true, 0L, 3, true));
+	assert(!rw_anisette_should_retry_connect_ex(true, 503L, 0, false));
+	assert(!rw_anisette_should_retry_connect_ex(false, 0L, 0, false));
+
+	int64_t b = 0, m = 0;
+	rw_anisette_backoff_bounds(true, &b, &m);
+	assert(b == 500LL && m == 2000LL);
+	rw_anisette_backoff_bounds(false, &b, &m);
+	assert(b == 2000LL && m == 16000LL);
+
+	assert(!rw_anisette_should_fallback_to_orig(true));
+	assert(rw_anisette_should_fallback_to_orig(false));
+
+	assert(rw_anisette_fallback_cache_usable(1000LL, 25999LL, 25000LL));
+	assert(!rw_anisette_fallback_cache_usable(1000LL, 26000LL, 25000LL));
+	assert(!rw_anisette_fallback_cache_usable(0LL, 1000LL, 25000LL));
+	assert(!rw_anisette_fallback_cache_usable(5000LL, 4000LL, 25000LL));
+
+	/* Success cache: fresh within 10s AND same 30s OTP bucket */
+	assert(rw_anisette_success_cache_fresh(1000LL, 10999LL, 50000LL, 50000LL, 10000LL));
+	assert(!rw_anisette_success_cache_fresh(1000LL, 11000LL, 50000LL, 50000LL, 10000LL));
+	assert(!rw_anisette_success_cache_fresh(1000LL, 2000LL, 50000LL, 50001LL, 10000LL));
+	assert(!rw_anisette_success_cache_fresh(1000LL, 999LL, 50000LL, 50000LL, 10000LL));
+	assert(!rw_anisette_success_cache_fresh(1000LL, 2000LL, 0LL, 0LL, 10000LL));
+}
+
+static void
+test_renew_guard_storm_protection(void)
+{
+	rw_renew_guard_t g;
+	memset(&g, 0, sizeof(g));
+	int64_t retry = 0LL;
+	uint32_t streak = 0u;
+
+	/* Interactive callers are never throttled */
+	for (int i = 0; i < 20; i++) {
+		assert(rw_renew_guard_check_and_record(&g, "com.apple.Preferences", 1000LL + i, &retry, &streak));
+		assert(rw_renew_guard_check_and_record(&g, "com.apple.Setup", 1000LL + i, &retry, &streak));
+	}
+
+	/* Per-client burst: 3 allowed in 120s, 4th triggers 30s cooldown */
+	assert(rw_renew_guard_check_and_record(&g, "com.apple.icloud.fmflocatord", 10000LL, &retry, &streak));
+	assert(rw_renew_guard_check_and_record(&g, "com.apple.icloud.fmflocatord", 20000LL, &retry, &streak));
+	assert(rw_renew_guard_check_and_record(&g, "com.apple.icloud.fmflocatord", 30000LL, &retry, &streak));
+	assert(!rw_renew_guard_check_and_record(&g, "com.apple.icloud.fmflocatord", 40000LL, &retry, &streak));
+	assert(retry == 30000LL && streak == 1u);
+
+	/* Another background client can still proceed up to global burst (6) */
+	assert(rw_renew_guard_check_and_record(&g, "com.apple.dataaccessd", 50000LL, &retry, &streak));
+	assert(rw_renew_guard_check_and_record(&g, "com.apple.dataaccessd", 51000LL, &retry, &streak));
+	assert(rw_renew_guard_check_and_record(&g, "com.apple.dataaccessd", 52000LL, &retry, &streak));
+	/* fmflocatord is still in cooldown at 52500ms */
+	assert(!rw_renew_guard_check_and_record(&g, "com.apple.icloud.fmflocatord", 52500LL, &retry, &streak));
+	assert(retry == 17500LL && streak == 1u);
+	/* Global window now has 6 (3 fmf + 3 dataaccess); a third client triggers global cooldown */
+	assert(!rw_renew_guard_check_and_record(&g, "com.apple.cloudd", 53000LL, &retry, &streak));
+	assert(retry == 30000LL && streak == 1u);
+
+	/* After 10 min quiet, state resets cleanly */
+	assert(rw_renew_guard_check_and_record(&g, "com.apple.icloud.fmflocatord", 700000LL, &retry, &streak));
+	assert(rw_renew_guard_check_and_record(&g, "com.apple.icloud.fmflocatord", 701000LL, &retry, &streak));
+	assert(rw_renew_guard_check_and_record(&g, "com.apple.icloud.fmflocatord", 702000LL, &retry, &streak));
+	/* Exponential backoff step 1 -> 30s, step 2 -> 60s */
+	assert(!rw_renew_guard_check_and_record(&g, "com.apple.icloud.fmflocatord", 703000LL, &retry, &streak));
+	assert(retry == 30000LL && streak == 1u);
+	assert(rw_renew_guard_check_and_record(&g, "com.apple.icloud.fmflocatord", 734000LL, &retry, &streak));
+	assert(rw_renew_guard_check_and_record(&g, "com.apple.icloud.fmflocatord", 735000LL, &retry, &streak));
+	assert(rw_renew_guard_check_and_record(&g, "com.apple.icloud.fmflocatord", 736000LL, &retry, &streak));
+	assert(!rw_renew_guard_check_and_record(&g, "com.apple.icloud.fmflocatord", 737000LL, &retry, &streak));
+	assert(retry == 60000LL && streak == 2u);
+
+	/* Slot eviction under >16 distinct clients remains safe */
+	memset(&g, 0, sizeof(g));
+	for (int i = 0; i < 24; i++) {
+		char cid[32];
+		snprintf(cid, sizeof(cid), "com.apple.test.%d", i);
+		(void)rw_renew_guard_check_and_record(&g, cid, 10000LL + i * 200000LL, &retry, &streak);
+	}
 }
 
 int
 main(void)
 {
 	test_self_2fa_and_icloud_signout_policies();
+	test_core_dav_and_cn_icloud_alignment();
+	test_anisette_loopback_http_and_cache();
+	test_renew_guard_storm_protection();
 	test_disabled_plist_xml();
 	test_disabled_plist_bplist();
 	test_fp_daemon_effective_presence();
