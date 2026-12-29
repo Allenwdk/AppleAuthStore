@@ -2378,6 +2378,9 @@ struct UnixnuFpdecWatcher {
         rw_fpdec_debounce_init(&deb);
 
         {
+#if defined(__APPLE__)
+            (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
             size_t ccnt = sync_armed_marker();
             (void)process_pending_requests();
             if (ccnt > 0u) {
@@ -2386,6 +2389,9 @@ struct UnixnuFpdecWatcher {
                 (void)scan_installed_sync(&bst);
                 rw_fpdec_debounce_on_scan_done(&deb, fuxi_monotonic_ms());
             }
+#if defined(__APPLE__)
+            (void)pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
         }
 
         while (!g_stop) {
@@ -3226,6 +3232,31 @@ struct FairPlayAutoEnroll {
 
 static FairPlayAutoEnroll g_fpenroll;
 
+static volatile int32_t g_async_workers = 0;
+#define FUXI_ANI_MAX_ASYNC_WORKERS 8
+
+static bool
+fuxi_try_acquire_async_worker(void)
+{
+    int32_t cur = __atomic_load_n(&g_async_workers, __ATOMIC_ACQUIRE);
+    while (cur < FUXI_ANI_MAX_ASYNC_WORKERS) {
+        if (__atomic_compare_exchange_n(&g_async_workers, &cur, cur + 1,
+                false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void
+fuxi_release_async_worker(void)
+{
+    __atomic_sub_fetch(&g_async_workers, 1, __ATOMIC_ACQ_REL);
+}
+
+static pthread_mutex_t g_fpdec_http_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_scan_http_mu = PTHREAD_MUTEX_INITIALIZER;
+
 static void
 handle_client(int cfd)
 {
@@ -3600,6 +3631,11 @@ handle_client(int cfd)
                 close(cfd);
                 return;
             }
+            if (!fuxi_try_acquire_async_worker()) {
+                send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"busy\"}");
+                close(cfd);
+                return;
+            }
             struct FpEnrollJob {
                 int fd;
                 std::vector<uint8_t> body;
@@ -3621,29 +3657,23 @@ handle_client(int cfd)
                         close(j->fd);
                         delete j;
                     }
+                    fuxi_release_async_worker();
                     return NULL;
                 }, job) == 0) {
                     pthread_detach(th);
                     return;
                 }
-                struct timeval etv = { 30, 0 };
-                (void)setsockopt(job->fd, SOL_SOCKET, SO_SNDTIMEO, &etv, sizeof(etv));
-                std::string resp;
-                int st = g_fpenroll.enroll_sync(job->body, resp);
                 if (!job->body.empty()) {
                     rw_fp_enroll::secure_zero(job->body.data(), job->body.size());
                 }
-                send_http_json(job->fd, st, http_reason(st), resp);
-                close(job->fd);
                 delete job;
-                return;
             }
-            send_http_json(cfd, 500, "Internal Server Error", "{\"error\":\"oom\"}");
+            fuxi_release_async_worker();
+            send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"worker_spawn_failed\"}");
             close(cfd);
             return;
         }
         if (fuxi_ani_path_is_endpoint(path, "/v1/fairplay/decrypt")) {
-            static pthread_mutex_t s_fpdec_mu = PTHREAD_MUTEX_INITIALIZER;
             if (strcmp(method, "POST") != 0) {
                 send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
                 close(cfd);
@@ -3678,8 +3708,9 @@ handle_client(int cfd)
             (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &ltv, sizeof(ltv));
             rw_fpdec_stats_t st;
             memset(&st, 0, sizeof(st));
-            (void)s_fpdec_mu;
+            pthread_mutex_lock(&g_fpdec_http_mu);
             rw_fpdec_err_t derr = g_fpdec_watcher.decrypt_bundle_sync(bundle_path.c_str(), &st);
+            pthread_mutex_unlock(&g_fpdec_http_mu);
             os_log_error(g_log, "unixnu-anisetted: fpdec bundle=%{public}s err=%{public}s dec=%u clear=%u unm=%u pages=%llu",
                          bundle_path.c_str(), rw_fpdec_err_str(derr),
                          st.binaries_decrypted, st.binaries_already_clear, st.binaries_unmatched,
@@ -3696,20 +3727,47 @@ handle_client(int cfd)
             return;
         }
         if (fuxi_ani_path_is_endpoint(path, "/v1/fairplay/scan")) {
-            static pthread_mutex_t s_scan_mu = PTHREAD_MUTEX_INITIALIZER;
-            struct timeval ltv = {120, 0};
-            (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &ltv, sizeof(ltv));
-            rw_fpdec_stats_t st;
-            memset(&st, 0, sizeof(st));
-            (void)s_scan_mu;
-            rw_fpdec_err_t derr = g_fpdec_watcher.scan_installed_sync(&st);
-            char jbuf[384];
-            snprintf(jbuf, sizeof(jbuf),
-                     "{\"ok\":%s,\"bundles\":%u,\"decrypted_bundles\":%u,\"binaries_decrypted\":%u,\"pages\":%llu,\"errors\":%u}",
-                     (derr == RW_FPDEC_OK) ? "true" : "false",
-                     st.bundles_scanned, st.bundles_decrypted, st.binaries_decrypted,
-                     (unsigned long long)st.pages_decrypted, st.errors);
-            send_http_json(cfd, 200, "OK", std::string(jbuf));
+            if (!fuxi_try_acquire_async_worker()) {
+                send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"busy\"}");
+                close(cfd);
+                return;
+            }
+            struct FpScanJob {
+                int fd;
+            };
+            FpScanJob *job = new (std::nothrow) FpScanJob{ cfd };
+            if (job != NULL) {
+                pthread_t th;
+                if (pthread_create(&th, NULL, [](void *arg) -> void * {
+                    @autoreleasepool {
+                        FpScanJob *j = (FpScanJob *)arg;
+                        struct timeval ltv = {120, 0};
+                        (void)setsockopt(j->fd, SOL_SOCKET, SO_SNDTIMEO, &ltv, sizeof(ltv));
+                        rw_fpdec_stats_t st;
+                        memset(&st, 0, sizeof(st));
+                        pthread_mutex_lock(&g_scan_http_mu);
+                        rw_fpdec_err_t derr = g_fpdec_watcher.scan_installed_sync(&st);
+                        pthread_mutex_unlock(&g_scan_http_mu);
+                        char jbuf[384];
+                        snprintf(jbuf, sizeof(jbuf),
+                                 "{\"ok\":%s,\"bundles\":%u,\"decrypted_bundles\":%u,\"binaries_decrypted\":%u,\"pages\":%llu,\"errors\":%u}",
+                                 (derr == RW_FPDEC_OK) ? "true" : "false",
+                                 st.bundles_scanned, st.bundles_decrypted, st.binaries_decrypted,
+                                 (unsigned long long)st.pages_decrypted, st.errors);
+                        send_http_json(j->fd, 200, "OK", std::string(jbuf));
+                        close(j->fd);
+                        delete j;
+                    }
+                    fuxi_release_async_worker();
+                    return NULL;
+                }, job) == 0) {
+                    pthread_detach(th);
+                    return;
+                }
+                delete job;
+            }
+            fuxi_release_async_worker();
+            send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"worker_spawn_failed\"}");
             close(cfd);
             return;
         }
@@ -4483,7 +4541,7 @@ main(int argc, char **argv)
         close(lfd);
         return 2;
     }
-    if (listen(lfd, 16) != 0) {
+    if (listen(lfd, 64) != 0) {
         os_log_error(g_log, "unixnu-anisetted: listen() failed errno=%d", errno);
         close(lfd);
         return 3;
